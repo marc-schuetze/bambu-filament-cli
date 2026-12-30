@@ -479,66 +479,6 @@ def spool_tray(spool: dict) -> int | None:
     return 255 if ams >= 254 else ams * 4 + int(spool["slotId"]) if ams < 16 else ams
 
 
-def plan_usage(tasks: list[dict], spools: list[dict], done: set, since: float):
-    """Decide which spool each finished print job consumed filament from.
-
-    Returns (rows, weights): one row per job and tray with keys job, tray, grams,
-    spool (or None) and reason; `weights` maps spool id to its new remaining weight.
-
-    - Jobs before `since`, still running, or already in `done` are skipped.
-    - A spool with RFID in the used tray is tracked by the printer itself: no booking.
-    - A manual spool assigned to that tray takes the filament.
-    - Otherwise a manual spool with the tray colour (and the same filamentId when the
-      job names a Bambu one): an opened spool if
-      exactly one matches, else the oldest full one if all candidates are the same
-      product. Anything else is reported as ambiguous and not booked.
-
-    Slot assignments are only known as they are now, so a spool swapped since the
-    job ran can be matched wrongly; review the plan before applying it.
-    """
-    weights = {s["id"]: s["netWeight"] for s in spools}
-    rows = []
-    jobs = [t for t in tasks if t.get("status") in (2, 3) and str(t["id"]) not in done
-            and t.get("startTime") and _ts(t["startTime"]) >= since]
-    for t in sorted(jobs, key=lambda t: t["startTime"]):
-        factor = _abort_factor(t)
-        for m in t.get("amsDetailMapping") or []:
-            tray, fid = m.get("ams"), m.get("filamentId") or ""
-            color = normalize_color((m.get("targetColor") or m.get("sourceColor") or "")[:8])
-            row = {"job": t, "tray": tray, "grams": (m.get("weight") or 0) * factor, "spool": None, "reason": ""}
-            rows.append(row)
-            if not row["grams"]:
-                row["reason"] = "no filament used"
-                continue
-            in_tray = [s for s in spools if spool_tray(s) == tray and s.get("devId") == t.get("deviceId")]
-            if in_tray and _has_rfid(in_tray[0]):
-                row["reason"] = "RFID spool, tracked by the printer"
-                continue
-            if in_tray:
-                spool = in_tray[0]
-            else:
-                cands = [s for s in spools if not _has_rfid(s) and weights[s["id"]] > 0
-                         and _same_color(s["color"], color)
-                         and (not fid.startswith("GF") or s["filamentId"] == fid)]
-                opened = [s for s in cands if weights[s["id"]] < s["totalNetWeight"]]
-                if len(opened) == 1:
-                    spool = opened[0]
-                elif not opened and cands and len({s["filamentId"] for s in cands}) == 1:
-                    spool = min(cands, key=lambda s: s["id"])
-                else:
-                    row["reason"] = (f"ambiguous: {len(opened) or len(cands)} matching spools" if cands
-                                     else f"no manual spool with colour {color}")
-                    continue
-            row["spool"] = spool
-            weights[spool["id"]] = max(0, weights[spool["id"]] - row["grams"])
-    changed = {s["id"]: round(weights[s["id"]]) for s in spools if round(weights[s["id"]]) != s["netWeight"]}
-    return rows, changed
-
-
-def _same_color(a: str, b: str) -> bool:
-    return normalize_color(a) == normalize_color(b)
-
-
 def _ts(value: str) -> float:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 

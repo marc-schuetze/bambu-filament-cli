@@ -7,7 +7,6 @@ print history. Changes made with `bambu` appear in Studio and Handy immediately.
 - spools grouped by filament and colour, or one per line with the AMS slot they sit in
 - add spools by Bambu colour code (gradient colours included), edit every field, delete
 - clean up manual entries once the real spool registered itself through its RFID tag
-- subtract the filament of finished print jobs from manually added spools
 - printers, live status (progress, layer, temperatures) and AMS trays, firmware
 - print history: per month, per colour, per job, with the plate image
 - slicer presets synced from Bambu Studio: list and delete
@@ -56,10 +55,6 @@ $ bambu rm 31502182
 $ bambu dedup                    # show manual entries replaced by RFID spools; --apply deletes
 $ bambu unslot 31502182          # release the AMS slot of a spool
 
-$ bambu usage --since 2026-12-13           # plan: which spool each print used
-$ bambu usage --apply                      # write the new weights
-$ bambu usage --job 1644693869 --spool 31502997 --apply
-
 $ bambu printers
 $ bambu status --watch 60
 My P2S           online   RUNNING
@@ -89,22 +84,6 @@ hand. When a manually added spool goes into the AMS later, Bambu Studio may offe
 to link it to the RFID spool; accept it. If the spool shows up twice anyway,
 `bambu dedup` finds the manual entry: same filament and colour, still full, and
 created before the RFID entry.
-
-## Filament use
-
-The printer keeps the remaining weight of RFID spools in the AMS up to date. Spools
-added by hand stay at their weight until you change it. `bambu usage` goes through
-the finished print jobs and assigns each AMS tray or external spool to a spool:
-
-1. RFID spool in that tray: skipped, the printer tracks it.
-2. Manual spool assigned to that tray: takes the filament.
-3. Otherwise a manual spool with the tray colour (and the same filament, if the
-   job names a Bambu one): the opened one if there is exactly one, else the oldest
-   full one. Anything ambiguous is listed and not booked.
-
-The first run needs `--since`; booked jobs are remembered in
-`~/.local/state/bambu-cli/usage.json`, so run it from one machine only. Slot
-assignments are only known as they are now, so check the plan before `--apply`.
 
 ## Limits
 

@@ -7,7 +7,6 @@ for machine-readable output.
 import argparse
 import getpass
 import json
-import os
 import sys
 import time
 from collections import defaultdict
@@ -266,63 +265,6 @@ def cmd_unslot(a):
     res = client.unbind_slot(s).get("results") or []
     codes = [r.get("code") for r in res]
     print("released" if codes and all(c == 0 for c in codes) else f"server answered {res}")
-
-
-def _usage_state_file() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    return Path(base) / "bambu-cli" / "usage.json"
-
-
-def cmd_usage(a):
-    """Subtract the filament of finished print jobs from manual spools."""
-    path = _usage_state_file()
-    state = json.loads(path.read_text()) if path.exists() else {"since": None, "jobs": {}}
-    if a.since:
-        state["since"] = a.since
-    if not state["since"]:
-        sys.exit("first run: pass --since YYYY-MM-DD (jobs before that date are never booked)")
-    since = datetime.fromisoformat(state["since"]).astimezone().timestamp()
-    client = api.Client()
-    tasks, spools = client.tasks(), client.spools()
-    by_id = {s["id"]: s for s in spools}
-
-    if a.job:
-        task = next((t for t in tasks if str(t["id"]) == a.job), None)
-        spool = next((s for s in spools if str(s["id"]) == str(a.spool)), None)
-        if not task or not spool:
-            sys.exit("job or spool not found")
-        grams = sum(g for *_, g in api.task_usage(task))
-        rows = [{"job": task, "tray": None, "grams": grams, "spool": spool, "reason": "assigned by hand"}]
-        weights = {spool["id"]: max(0, round(spool["netWeight"] - grams))}
-    else:
-        rows, weights = api.plan_usage(tasks, spools, set(state["jobs"]), since)
-
-    if a.json:
-        out_json([{"job": r["job"]["id"], "tray": r["tray"], "grams": round(r["grams"], 1),
-                   "spool": r["spool"]["id"] if r["spool"] else None, "reason": r["reason"]} for r in rows])
-    else:
-        for r in rows:
-            t, sp = r["job"], r["spool"]
-            tray = api.tray_label(r["tray"]) if r["tray"] is not None else "-"
-            target = (f"-> {sp['id']} {sp['filamentName']} {api.normalize_color(sp['color'])}" if sp else r["reason"])
-            print(f"{_local(t['startTime'])}  {tray:<4} {r['grams']:6.1f} g  {target}  [{(t.get('title') or '')[:40]}]")
-        for sid, new in weights.items():
-            print(f"spool {sid} {by_id[sid]['filamentName']}: {by_id[sid]['netWeight']} -> {new} g")
-        if not rows:
-            print(f"no new jobs since {state['since']}")
-    if not a.apply:
-        if rows and not a.json:
-            print("dry run; --apply writes the weights and remembers the jobs")
-        return
-    for sid, new in weights.items():
-        client.update(sid, by_id[sid]["filamentName"], netWeight=new)
-    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    for r in rows:
-        state["jobs"][str(r["job"]["id"])] = {"at": stamp, "spool": r["spool"]["id"] if r["spool"] else None,
-                                              "grams": round(r["grams"], 1), "reason": r["reason"]}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=1))
-    print(f"updated {len(weights)} spools, {len({r['job']['id'] for r in rows})} jobs recorded in {path}")
 
 
 # --- printers ----------------------------------------------------------------
@@ -633,12 +575,6 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("unslot", cmd_unslot, "release the AMS slot a spool is assigned to")
     s.add_argument("id")
     s.add_argument("--dry-run", action="store_true")
-
-    s = add("usage", cmd_usage, "subtract filament of finished print jobs from manual spools")
-    s.add_argument("--since", metavar="YYYY-MM-DD", help="ignore older jobs (required once, then remembered)")
-    s.add_argument("--apply", action="store_true", help="write weights (default: only show the plan)")
-    s.add_argument("--job", help="book one job by hand, with --spool")
-    s.add_argument("--spool", help="spool id for --job")
 
     add("printers", cmd_printers, "printers bound to the account")
     add("ams", cmd_ams, "AMS trays live from the printer, matched to inventory spools")
