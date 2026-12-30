@@ -1,0 +1,49 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from bambu_cli import api, cli
+
+
+class Credentials(unittest.TestCase):
+    def test_save_env_merges_keys_and_sets_mode_600(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / ".env"
+            p.write_text("# comment\nBAMBU_ACCOUNT=a@b\n")
+            api.save_env({"BAMBU_TOKEN": "x=y"}, p)
+            self.assertEqual(api.load_env(p), {"BAMBU_ACCOUNT": "a@b", "BAMBU_TOKEN": "x=y"})
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+
+
+class Records(unittest.TestCase):
+    SETTING = {"filamentVendor": "Bambu Lab", "filamentType": "PETG", "filamentName": "PETG Translucent",
+               "filamentId": "GFG01", "isSupport": False}
+
+    def test_spool_body_keeps_alpha_only_for_transparent(self):
+        clear = api.spool_body({"fila_color": ["#00000000"]}, self.SETTING)
+        black = api.spool_body({"fila_color": ["#000000ff"]}, self.SETTING, note="n")
+        self.assertEqual(clear["color"], "#00000000")
+        self.assertEqual(black["color"], "#000000")
+        self.assertEqual((black["createType"], black["netWeight"], black["note"]), ("manual", 1000, "n"))
+
+    def test_normalize_color(self):
+        self.assertEqual(api.normalize_color("#ffffffff"), "#FFFFFF")
+        self.assertEqual(api.normalize_color("#00000000"), "#00000000")
+
+    def test_task_usage_scales_aborted_jobs(self):
+        mapping = [{"filamentId": "GFA00", "sourceColor": "FFFFFFFF", "weight": 100}]
+        done = {"status": 2, "amsDetailMapping": mapping}
+        aborted = {"status": 3, "costTime": 3600, "startTime": "2026-12-30T07:00:00Z",
+                   "endTime": "2026-12-30T07:30:00Z", "amsDetailMapping": mapping}
+        self.assertEqual(list(api.task_usage(done)), [("GFA00", "#FFFFFF", 100.0)])
+        self.assertAlmostEqual(list(api.task_usage(aborted))[0][2], 50.0)
+
+
+class Parser(unittest.TestCase):
+    def test_add_defaults(self):
+        a = cli.build_parser().parse_args(["add", "10100"])
+        self.assertEqual((a.qty, a.weight, a.dry_run), (1, 1000, False))
+
+
+if __name__ == "__main__":
+    unittest.main()

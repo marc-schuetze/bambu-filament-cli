@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Run the CLI from this checkout's virtualenv; install.sh links this file into ~/.local/bin.
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+exec "$DIR/.venv/bin/bambu" "$@"

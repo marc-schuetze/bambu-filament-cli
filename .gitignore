@@ -1,0 +1,5 @@
+# local secrets — never commit
+.env
+*.token
+__pycache__/
+.venv/
