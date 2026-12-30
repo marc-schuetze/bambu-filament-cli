@@ -236,6 +236,20 @@ class Client:
         """Account profile (uid, name, ...)."""
         return self._call("GET", "/v1/user-service/my/profile")
 
+    def uid(self) -> str:
+        """Numeric account id; the MQTT broker expects it as user name `u_<uid>`."""
+        p = self.profile()
+        return str(p.get("uidStr") or p["uid"])
+
+    def live(self, dev_id: str, wait: float = 8) -> dict:
+        """Live printer report (progress, temperatures, AMS trays) through the cloud MQTT broker."""
+        from . import mqtt
+        region = "china" if "bambulab.cn" in self.api else "global"
+        try:
+            return mqtt.printer_state(self.uid(), self.token, dev_id, region, wait)
+        except (OSError, ConnectionError) as e:
+            raise ApiError(f"MQTT: {e}") from e
+
     # Filament Manager (spool inventory)
 
     def spools(self) -> list[dict]:
@@ -429,20 +443,100 @@ def _has_rfid(spool: dict) -> bool:
     return bool(rfid.strip("0"))
 
 
+def _abort_factor(task: dict) -> float:
+    """1.0 for finished jobs; elapsed / planned time for aborted ones (status 3)."""
+    if task.get("status") == 3 and task.get("costTime"):
+        try:
+            return min(1.0, max(0.0, (_ts(task["endTime"]) - _ts(task["startTime"])) / task["costTime"]))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            pass
+    return 1.0
+
+
 def task_usage(task: dict):
     """Yield (filamentId, colour, grams) for each filament a print job used.
 
     The API reports the sliced weight. For aborted jobs (status 3) the weight is
     scaled by elapsed time / planned time, so those numbers are estimates.
     """
-    factor = 1.0
-    if task.get("status") == 3 and task.get("costTime"):
-        try:
-            factor = min(1.0, max(0.0, (_ts(task["endTime"]) - _ts(task["startTime"])) / task["costTime"]))
-        except (KeyError, TypeError, ValueError, AttributeError):
-            factor = 1.0
+    factor = _abort_factor(task)
     for m in task.get("amsDetailMapping") or []:
         yield m.get("filamentId", ""), normalize_color((m.get("sourceColor") or "")[:6]), (m.get("weight") or 0) * factor
+
+
+def tray_label(tray) -> str:
+    """AMS tray index as used in print jobs (0-15, 255 = external holder) to "A1".."D4" / "ext"."""
+    tray = int(tray)
+    return "ext" if tray >= 254 else f"{chr(65 + tray // 4)}{tray % 4 + 1}" if tray < 16 else str(tray)
+
+
+def spool_tray(spool: dict) -> int | None:
+    """Tray index of the slot a spool is assigned to, in the numbering of print jobs."""
+    if not spool.get("inPrinter") or spool.get("slotId") in (None, ""):
+        return None
+    ams = int(spool.get("amsId") or 0)
+    # AMS HT units (ids >= 128) map to their own id; unverified, no such unit at hand.
+    return 255 if ams >= 254 else ams * 4 + int(spool["slotId"]) if ams < 16 else ams
+
+
+def plan_usage(tasks: list[dict], spools: list[dict], done: set, since: float):
+    """Decide which spool each finished print job consumed filament from.
+
+    Returns (rows, weights): one row per job and tray with keys job, tray, grams,
+    spool (or None) and reason; `weights` maps spool id to its new remaining weight.
+
+    - Jobs before `since`, still running, or already in `done` are skipped.
+    - A spool with RFID in the used tray is tracked by the printer itself: no booking.
+    - A manual spool assigned to that tray takes the filament.
+    - Otherwise a manual spool with the tray colour (and the same filamentId when the
+      job names a Bambu one): an opened spool if
+      exactly one matches, else the oldest full one if all candidates are the same
+      product. Anything else is reported as ambiguous and not booked.
+
+    Slot assignments are only known as they are now, so a spool swapped since the
+    job ran can be matched wrongly; review the plan before applying it.
+    """
+    weights = {s["id"]: s["netWeight"] for s in spools}
+    rows = []
+    jobs = [t for t in tasks if t.get("status") in (2, 3) and str(t["id"]) not in done
+            and t.get("startTime") and _ts(t["startTime"]) >= since]
+    for t in sorted(jobs, key=lambda t: t["startTime"]):
+        factor = _abort_factor(t)
+        for m in t.get("amsDetailMapping") or []:
+            tray, fid = m.get("ams"), m.get("filamentId") or ""
+            color = normalize_color((m.get("targetColor") or m.get("sourceColor") or "")[:8])
+            row = {"job": t, "tray": tray, "grams": (m.get("weight") or 0) * factor, "spool": None, "reason": ""}
+            rows.append(row)
+            if not row["grams"]:
+                row["reason"] = "no filament used"
+                continue
+            in_tray = [s for s in spools if spool_tray(s) == tray and s.get("devId") == t.get("deviceId")]
+            if in_tray and _has_rfid(in_tray[0]):
+                row["reason"] = "RFID spool, tracked by the printer"
+                continue
+            if in_tray:
+                spool = in_tray[0]
+            else:
+                cands = [s for s in spools if not _has_rfid(s) and weights[s["id"]] > 0
+                         and _same_color(s["color"], color)
+                         and (not fid.startswith("GF") or s["filamentId"] == fid)]
+                opened = [s for s in cands if weights[s["id"]] < s["totalNetWeight"]]
+                if len(opened) == 1:
+                    spool = opened[0]
+                elif not opened and cands and len({s["filamentId"] for s in cands}) == 1:
+                    spool = min(cands, key=lambda s: s["id"])
+                else:
+                    row["reason"] = (f"ambiguous: {len(opened) or len(cands)} matching spools" if cands
+                                     else f"no manual spool with colour {color}")
+                    continue
+            row["spool"] = spool
+            weights[spool["id"]] = max(0, weights[spool["id"]] - row["grams"])
+    changed = {s["id"]: round(weights[s["id"]]) for s in spools if round(weights[s["id"]]) != s["netWeight"]}
+    return rows, changed
+
+
+def _same_color(a: str, b: str) -> bool:
+    return normalize_color(a) == normalize_color(b)
 
 
 def _ts(value: str) -> float:

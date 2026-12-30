@@ -7,6 +7,7 @@ for machine-readable output.
 import argparse
 import getpass
 import json
+import os
 import sys
 import time
 from collections import defaultdict
@@ -267,6 +268,63 @@ def cmd_unslot(a):
     print("released" if codes and all(c == 0 for c in codes) else f"server answered {res}")
 
 
+def _usage_state_file() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return Path(base) / "bambu-cli" / "usage.json"
+
+
+def cmd_usage(a):
+    """Subtract the filament of finished print jobs from manual spools."""
+    path = _usage_state_file()
+    state = json.loads(path.read_text()) if path.exists() else {"since": None, "jobs": {}}
+    if a.since:
+        state["since"] = a.since
+    if not state["since"]:
+        sys.exit("first run: pass --since YYYY-MM-DD (jobs before that date are never booked)")
+    since = datetime.fromisoformat(state["since"]).astimezone().timestamp()
+    client = api.Client()
+    tasks, spools = client.tasks(), client.spools()
+    by_id = {s["id"]: s for s in spools}
+
+    if a.job:
+        task = next((t for t in tasks if str(t["id"]) == a.job), None)
+        spool = next((s for s in spools if str(s["id"]) == str(a.spool)), None)
+        if not task or not spool:
+            sys.exit("job or spool not found")
+        grams = sum(g for *_, g in api.task_usage(task))
+        rows = [{"job": task, "tray": None, "grams": grams, "spool": spool, "reason": "assigned by hand"}]
+        weights = {spool["id"]: max(0, round(spool["netWeight"] - grams))}
+    else:
+        rows, weights = api.plan_usage(tasks, spools, set(state["jobs"]), since)
+
+    if a.json:
+        out_json([{"job": r["job"]["id"], "tray": r["tray"], "grams": round(r["grams"], 1),
+                   "spool": r["spool"]["id"] if r["spool"] else None, "reason": r["reason"]} for r in rows])
+    else:
+        for r in rows:
+            t, sp = r["job"], r["spool"]
+            tray = api.tray_label(r["tray"]) if r["tray"] is not None else "-"
+            target = (f"-> {sp['id']} {sp['filamentName']} {api.normalize_color(sp['color'])}" if sp else r["reason"])
+            print(f"{_local(t['startTime'])}  {tray:<4} {r['grams']:6.1f} g  {target}  [{(t.get('title') or '')[:40]}]")
+        for sid, new in weights.items():
+            print(f"spool {sid} {by_id[sid]['filamentName']}: {by_id[sid]['netWeight']} -> {new} g")
+        if not rows:
+            print(f"no new jobs since {state['since']}")
+    if not a.apply:
+        if rows and not a.json:
+            print("dry run; --apply writes the weights and remembers the jobs")
+        return
+    for sid, new in weights.items():
+        client.update(sid, by_id[sid]["filamentName"], netWeight=new)
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    for r in rows:
+        state["jobs"][str(r["job"]["id"])] = {"at": stamp, "spool": r["spool"]["id"] if r["spool"] else None,
+                                              "grams": round(r["grams"], 1), "reason": r["reason"]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=1))
+    print(f"updated {len(weights)} spools, {len({r['job']['id'] for r in rows})} jobs recorded in {path}")
+
+
 # --- printers ----------------------------------------------------------------
 
 def cmd_printers(a):
@@ -297,28 +355,100 @@ def _status_rows(client):
     return rows
 
 
+def _live_rows(client):
+    rows = []
+    for d in client.devices():
+        row = {"device": d.get("name", "").strip(), "dev_id": d["dev_id"], "online": d.get("online"),
+               "status": d.get("print_status")}
+        if d.get("online"):
+            st = client.live(d["dev_id"])
+            row.update(status=st.get("gcode_state") or row["status"], job=st.get("subtask_name"),
+                       progress=st.get("mc_percent"), remaining_min=st.get("mc_remaining_time"),
+                       layer=st.get("layer_num"), layers=st.get("total_layer_num"),
+                       nozzle=st.get("nozzle_temper"), nozzle_target=st.get("nozzle_target_temper"),
+                       bed=st.get("bed_temper"), bed_target=st.get("bed_target_temper"),
+                       error=st.get("print_error") or 0, hms=st.get("hms") or [])
+        rows.append(row)
+    return rows
+
+
+def _print_live(r):
+    print(f"{r['device']:<16} {'online' if r['online'] else 'offline':<8} {r['status'] or ''}")
+    if r.get("job") and r["status"] in ("RUNNING", "PAUSE", "PREPARE"):
+        eta = datetime.fromtimestamp(time.time() + (r["remaining_min"] or 0) * 60).strftime("%H:%M")
+        print(f"  {r['job']}\n  {r['progress']}%, layer {r['layer']}/{r['layers']}, "
+              f"{_duration((r['remaining_min'] or 0) * 60)} left (ETA {eta})")
+    if "nozzle" in r:
+        print(f"  nozzle {r['nozzle']:.0f}/{r['nozzle_target']:.0f} C, bed {r['bed']:.0f}/{r['bed_target']:.0f} C")
+    if r.get("error") or r.get("hms"):
+        print(f"  error {r['error']}, {len(r['hms'])} HMS messages")
+
+
 def cmd_status(a):
     client = api.Client()
     while True:
-        rows = _status_rows(client)
+        try:
+            rows, live = _live_rows(client), True
+        except api.ApiError as e:
+            print(f"warning: {e}; falling back to the estimate from the print history", file=sys.stderr)
+            rows, live = _status_rows(client), False
         if a.json:
             out_json(rows)
         else:
             if a.watch:
                 print("\033[2J\033[H", end="")
             for r in rows:
-                head = f"{r['device']:<16} {'online' if r['online'] else 'offline':<8} {r['status'] or ''}"
-                if "job" in r:
+                if live:
+                    _print_live(r)
+                elif "job" in r:
                     eta = datetime.fromtimestamp(time.time() + r["remaining_est_s"]).strftime("%H:%M")
-                    print(f"{head}\n  {r['job']}\n  started {_local(r['started'])}, ~{r['progress_est'] * 100:.0f}%, "
-                          f"~{_duration(r['remaining_est_s'])} left (ETA ~{eta}), {r['grams']} g")
+                    print(f"{r['device']:<16} {r['status'] or ''}\n  {r['job']}\n  started {_local(r['started'])}, "
+                          f"~{r['progress_est'] * 100:.0f}%, ~{_duration(r['remaining_est_s'])} left (ETA ~{eta})")
                 else:
-                    print(head)
+                    print(f"{r['device']:<16} {r['status'] or ''}")
             if a.watch:
-                print(f"\n(progress estimated from the sliced time; refresh every {a.watch}s, Ctrl-C to stop)")
+                print(f"\n(refresh every {a.watch}s, Ctrl-C to stop)")
         if not a.watch:
             return
         time.sleep(a.watch)
+
+
+def cmd_ams(a):
+    """AMS trays as the printer reports them, matched to inventory spools."""
+    client = api.Client()
+    spools = client.spools()
+    names = color_names(_try_catalog())
+    result = []
+    for d in client.devices():
+        if not d.get("online"):
+            continue
+        ams = client.live(d["dev_id"]).get("ams") or {}
+        for unit in ams.get("ams") or []:
+            u = {"device": d.get("name", "").strip(), "unit": int(unit["id"]), "humidity_pct": unit.get("humidity_raw"),
+                 "temp": unit.get("temp"), "trays": []}
+            for t in unit.get("tray") or []:
+                idx = int(unit["id"]) * 4 + int(t["id"])
+                spool = next((s for s in spools if api.spool_tray(s) == idx and s.get("devId") == d["dev_id"]), None)
+                color = api.normalize_color(t.get("tray_color") or "")
+                u["trays"].append({
+                    "tray": api.tray_label(idx), "type": t.get("tray_sub_brands") or t.get("tray_type") or "",
+                    "color": color, "name": names.get((t.get("tray_info_idx"), color), ""),
+                    "remain_pct": t.get("remain") if (t.get("remain") or -1) >= 0 else None,
+                    "rfid": bool((t.get("tag_uid") or "").strip("0")), "filament_id": t.get("tray_info_idx"),
+                    "spool": spool["id"] if spool else None, "spool_grams": spool["netWeight"] if spool else None})
+            result.append(u)
+    if a.json:
+        return out_json(result)
+    for u in result:
+        print(f"{u['device']} AMS {chr(65 + u['unit'])}: {u['humidity_pct']}% humidity, {u['temp']} C")
+        for t in u["trays"]:
+            if not t["type"]:
+                print(f"  {t['tray']}  empty")
+                continue
+            remain = f"{t['remain_pct']}%" if t["remain_pct"] is not None else "?"
+            spool = f"spool {t['spool']} ({t['spool_grams']} g)" if t["spool"] else "no inventory spool"
+            print(f"  {t['tray']}  {t['type']:<12} {t['name'] or t['color']:<16} {remain:>4}  "
+                  f"{'RFID  ' if t['rfid'] else 'manual'}  {spool}")
 
 
 def cmd_firmware(a):
@@ -504,8 +634,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--dry-run", action="store_true")
 
+    s = add("usage", cmd_usage, "subtract filament of finished print jobs from manual spools")
+    s.add_argument("--since", metavar="YYYY-MM-DD", help="ignore older jobs (required once, then remembered)")
+    s.add_argument("--apply", action="store_true", help="write weights (default: only show the plan)")
+    s.add_argument("--job", help="book one job by hand, with --spool")
+    s.add_argument("--spool", help="spool id for --job")
+
     add("printers", cmd_printers, "printers bound to the account")
-    s = add("status", cmd_status, "printer state and current job")
+    add("ams", cmd_ams, "AMS trays live from the printer, matched to inventory spools")
+    s = add("status", cmd_status, "live printer state and current job")
     s.add_argument("--watch", type=int, metavar="SECONDS", help="refresh periodically")
     s = add("firmware", cmd_firmware, "installed and available firmware")
     s.add_argument("--notes", action="store_true", help="print release notes")

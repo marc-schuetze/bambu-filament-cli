@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bambu_cli import api, cli
+from bambu_cli import api, cli, mqtt
 
 
 class Credentials(unittest.TestCase):
@@ -66,6 +66,54 @@ class Helpers(unittest.TestCase):
         t = {"startTime": "2026-12-30T10:00:00Z", "costTime": 7200}
         done, left = api.task_progress(t, now=api._ts("2026-12-30T11:00:00Z"))
         self.assertEqual((round(done, 2), int(left)), (0.5, 3600))
+
+
+class Usage(unittest.TestCase):
+    def job(self, id, tray, grams, color="FFFFFFFF", fid="GFA00", status=2):
+        return {"id": id, "status": status, "startTime": f"2026-12-2{id}T10:00:00Z", "endTime": None,
+                "costTime": 3600, "deviceId": "DEV",
+                "amsDetailMapping": [{"ams": tray, "filamentId": fid, "targetColor": color, "weight": grams}]}
+
+    def spool(self, id, net=1000, rfid="", tray=None, color="#FFFFFF"):
+        s = {"id": id, "RFID": rfid, "netWeight": net, "totalNetWeight": 1000, "filamentId": "GFA00",
+             "color": color, "createdAt": 0, "inPrinter": tray is not None, "devId": "DEV"}
+        if tray is not None:
+            s.update(amsId=tray // 4, slotId=str(tray % 4))
+        return s
+
+    def test_rfid_tray_skipped_manual_tray_booked(self):
+        spools = [self.spool(1, rfid="AB" * 16, tray=1), self.spool(2, tray=0)]
+        rows, weights = api.plan_usage([self.job(1, 1, 50), self.job(2, 0, 30)], spools, set(), 0)
+        self.assertEqual([r["spool"] and r["spool"]["id"] for r in rows], [None, 2])
+        self.assertEqual(weights, {2: 970})
+
+    def test_opened_spool_preferred_then_reused(self):
+        spools = [self.spool(5), self.spool(6, net=400)]
+        rows, weights = api.plan_usage([self.job(1, 255, 100), self.job(2, 255, 50)], spools, set(), 0)
+        self.assertEqual(weights, {6: 250})
+
+    def test_full_spools_take_oldest_and_done_jobs_skipped(self):
+        spools = [self.spool(9), self.spool(7)]
+        rows, weights = api.plan_usage([self.job(1, 255, 100), self.job(2, 255, 10)], spools, {"2"}, 0)
+        self.assertEqual(weights, {7: 900})
+
+    def test_two_opened_spools_are_ambiguous(self):
+        spools = [self.spool(1, net=500), self.spool(2, net=600)]
+        rows, weights = api.plan_usage([self.job(1, 255, 10)], spools, set(), 0)
+        self.assertEqual((weights, rows[0]["reason"][:9]), ({}, "ambiguous"))
+
+    def test_tray_label(self):
+        self.assertEqual([api.tray_label(t) for t in (0, 3, 5, 255)], ["A1", "A4", "B2", "ext"])
+
+
+class Mqtt(unittest.TestCase):
+    def test_remaining_length_encoding(self):
+        self.assertEqual(mqtt._packet(0x30, b"x" * 200)[:3], bytes([0x30, 0xC8, 0x01]))
+
+    def test_merge_keeps_nested_fields(self):
+        state = {"ams": {"temp": "30", "humidity": "2"}}
+        mqtt.merge(state, {"ams": {"temp": "31"}, "mc_percent": 5})
+        self.assertEqual(state, {"ams": {"temp": "31", "humidity": "2"}, "mc_percent": 5})
 
 
 class Parser(unittest.TestCase):
