@@ -39,7 +39,42 @@ class Records(unittest.TestCase):
         self.assertAlmostEqual(list(api.task_usage(aborted))[0][2], 50.0)
 
 
+class Helpers(unittest.TestCase):
+    def spool(self, id, rfid="", created=0, note="", net=1000, color="#000000"):
+        return {"id": id, "RFID": rfid, "createdAt": created, "note": note, "filamentId": "GFA00",
+                "color": color, "netWeight": net, "totalNetWeight": 1000}
+
+    def test_twins_only_when_manual_entry_is_older(self):
+        old_rfid = self.spool(1, rfid="AB" * 16, created=10)
+        manual = self.spool(2, created=20)
+        self.assertEqual(api.find_twins([old_rfid, manual]), [])
+        new_rfid = self.spool(3, rfid="CD" * 16, created=30)
+        self.assertEqual([(r["id"], m["id"]) for r, m in api.find_twins([old_rfid, manual, new_rfid])], [(3, 2)])
+
+    def test_twins_skip_used_and_other_colours(self):
+        manual = self.spool(2, created=5, net=400)
+        other = self.spool(4, created=5, color="#FFFFFF")
+        rfid = self.spool(3, rfid="CD" * 16, created=30)
+        self.assertEqual(api.find_twins([manual, other, rfid]), [])
+
+    def test_slot_label(self):
+        self.assertEqual(api.slot_label({"inPrinter": True, "amsId": 0, "slotId": "2"}), "A3")
+        self.assertEqual(api.slot_label({"inPrinter": True, "amsId": 255, "slotId": "0"}), "ext")
+        self.assertEqual(api.slot_label({"inPrinter": False}), "")
+
+    def test_task_progress(self):
+        t = {"startTime": "2026-12-30T10:00:00Z", "costTime": 7200}
+        done, left = api.task_progress(t, now=api._ts("2026-12-30T11:00:00Z"))
+        self.assertEqual((round(done, 2), int(left)), (0.5, 3600))
+
+
 class Parser(unittest.TestCase):
+    def test_json_flag_before_and_after_command(self):
+        p = cli.build_parser()
+        self.assertTrue(p.parse_args(["--json", "spools"]).json)
+        self.assertTrue(p.parse_args(["spools", "--json"]).json)
+        self.assertFalse(getattr(p.parse_args(["spools"]), "json", False))
+
     def test_add_defaults(self):
         a = cli.build_parser().parse_args(["add", "10100"])
         self.assertEqual((a.qty, a.weight, a.dry_run), (1, 1000, False))

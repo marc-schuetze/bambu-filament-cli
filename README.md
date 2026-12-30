@@ -1,13 +1,17 @@
 # bambu
 
-Command-line client for the Bambu Lab **Filament Manager**, the spool inventory
-that Bambu Studio and the Bambu Handy app show. Changes made with `bambu` appear in
-Studio and Handy immediately, and the other way round.
+Command-line client for the Bambu Lab cloud: the **Filament Manager** spool
+inventory that Bambu Studio and the Bambu Handy app show, your printers, and the
+print history. Changes made with `bambu` appear in Studio and Handy immediately.
 
-- list spools grouped by filament and colour, or one line per spool
-- add spools by Bambu colour code, e.g. straight from a store invoice
-- change remaining weight, note or colour; delete spools
-- print history: jobs, aborted jobs, print time and filament use per month and colour
+- spools grouped by filament and colour, or one per line with the AMS slot they sit in
+- add spools by Bambu colour code (gradient colours included), edit every field, delete
+- clean up manual entries once the real spool registered itself through its RFID tag
+- printers, current job with estimated progress, firmware and release notes
+- print history: per month, per colour, per job, with the plate image
+- slicer presets synced from Bambu Studio: list and delete
+
+Every command accepts `--json`.
 
 Python 3.12+, standard library only.
 
@@ -22,12 +26,13 @@ bambu login
 
 `bambu login` asks for the account email and password, then for the code Bambu
 mails you. Accounts created with Google or Apple sign-in have no password: leave
-it empty. The token is stored in `~/.config/bambu-cli/.env` with mode 600
-(`BAMBU_ENV_FILE` overrides the path). It is valid for about a year.
+it empty. China-region accounts use `bambu login --region china`. The token is
+stored in `~/.config/bambu-cli/.env` with mode 600 (`BAMBU_ENV_FILE` overrides the
+path); `bambu` warns two weeks before it expires. `bambu doctor` checks the setup.
 
-Colour names come from the colour catalogue Bambu Studio keeps in
-`~/.config/BambuStudio/system/BBL/filament/filaments_color_codes.json`. Without a
-local Bambu Studio, point `BAMBU_COLOR_CODES` at a copy of that file.
+Colour names come from Bambu's colour catalogue: the copy a local Bambu Studio
+keeps, otherwise the file from the Bambu Studio repository, cached for a week in
+`~/.cache/bambu-cli/`. `BAMBU_COLOR_CODES` points at another copy.
 
 ## Usage
 
@@ -38,17 +43,31 @@ PLA Basic         Jade White              6 spools (5 full)   5.75 kg
 PLA Matte         Ivory White             3 spools (3 full)   3.00 kg
 ...
 
-$ bambu spools --list            # id, grams, source (ams = RFID, manual), note
+$ bambu spools --list            # id, grams, source (ams = RFID, manual), slot, note
+$ bambu spools --low 200         # nearly empty spools
 $ bambu catalog jade             # find a colour code
 10100  GFA00  PLA Basic            Jade White               #FFFFFFFF
 
 $ bambu add 10100 -n 4 --note "order 2026-12-29" --dry-run
 $ bambu add 10100 -n 4 --note "order 2026-12-29"
-$ bambu set 31502182 --weight 350
+$ bambu set 31502182 --weight 350          # also --total --empty --color --colors --name ...
 $ bambu rm 31502182
+$ bambu dedup                    # show manual entries replaced by RFID spools; --apply deletes
+$ bambu unslot 31502182          # release the AMS slot of a spool
+
+$ bambu printers
+$ bambu status --watch 60
+My P2S           online   RUNNING
+  Skadis holder
+  started 2026-12-30 16:56, ~6%, ~4h17 left (ETA ~21:31), 153.19 g
+$ bambu firmware --notes
 
 $ bambu history                  # per month and per colour
 $ bambu history --month 2026-12 --list
+$ bambu history --show 1644693869 --cover plate.png
+
+$ bambu presets                  # slicer presets synced to the cloud
+$ bambu presets rm PFUS7411753ef41ea0 --dry-run
 ```
 
 Bambu store invoices print the colour code in the variant line, for example
@@ -57,15 +76,27 @@ Bambu store invoices print the colour code in the variant line, for example
 Spools that were already put into an AMS are registered through their RFID tag.
 Check `bambu spools --list` for `ams` entries before adding the same spools by
 hand. When a manually added spool goes into the AMS later, Bambu Studio may offer
-to link it to the RFID spool; accept, or the spool shows up twice.
+to link it to the RFID spool; accept it. If the spool shows up twice anyway,
+`bambu dedup` finds the manual entry: same filament and colour, still full, and
+created before the RFID entry.
 
 ## Limits
 
 Bambu Lab does not document this API. The endpoints come from the
 [open-bamboo-networking](https://github.com/ClusterM/open-bamboo-networking)
-research notes and were checked against Bambu Studio 02.09.02.65; a Studio update
-can change them. Filament use of aborted print jobs is estimated from their
-runtime. Login with an authenticator app (TOTP) is implemented but untested.
+research notes and [OpenBambuAPI](https://github.com/Doridian/OpenBambuAPI), and
+were checked against a live account with Bambu Studio 02.09.02.65; a Studio update
+can change them. The client identifies itself as `bambu-filament-cli/<version>`.
+
+- The cloud reports no live print progress; `status` estimates it from the start
+  time and the sliced print time.
+- Filament use of aborted jobs is estimated from their runtime.
+- A display name, once set on a spool, cannot be cleared again (the API rejects
+  empty values).
+- Login with an authenticator app (TOTP) and China-region SMS login are
+  implemented but untested.
+- Starting or stopping prints, the camera and timelapses are out of reach: they
+  need signed printer commands or LAN access.
 
 Not affiliated with Bambu Lab.
 

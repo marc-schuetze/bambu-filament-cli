@@ -1,17 +1,25 @@
-"""bambu - manage the Bambu Lab Filament Manager inventory from the command line.
+"""bambu - Bambu Lab cloud from the command line: spool inventory, printers, print history.
 
-The inventory is the one Bambu Studio and the Bambu Handy app show; changes made
-here appear there immediately.
+The spool inventory is the Filament Manager that Bambu Studio and the Bambu Handy
+app show; changes made here appear there immediately. Add --json to any command
+for machine-readable output.
 """
 import argparse
 import getpass
 import json
 import sys
+import time
 from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
 
 from . import api
 
-TASK_STATUS = {2: "done", 3: "aborted", 4: "running"}
+TASK_STATUS = {1: "queued", 2: "done", 3: "aborted", 4: "running"}
+
+
+def out_json(data):
+    print(json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def color_names(catalog: dict) -> dict:
@@ -26,47 +34,101 @@ def color_names(catalog: dict) -> dict:
 def _try_catalog() -> dict:
     try:
         return api.color_catalog()
-    except api.ApiError:
+    except api.ApiError as e:
+        print(f"warning: {e}", file=sys.stderr)
         return {}
 
 
-# --- commands ----------------------------------------------------------------
+def _local(ts: str) -> str:
+    """ISO UTC timestamp from the API as local 'YYYY-MM-DD HH:MM'."""
+    if not ts:
+        return ""
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}"
+
+
+def _public_device(d: dict) -> dict:
+    return {k: v for k, v in d.items() if k != "dev_access_code"}
+
+
+# --- account -----------------------------------------------------------------
 
 def cmd_login(a):
-    account = a.account or api.load_env().get("BAMBU_ACCOUNT") or input("Bambu account (email): ").strip()
+    account = a.account or api.load_env().get("BAMBU_ACCOUNT") or input("Bambu account (email or phone): ").strip()
+    region = a.region or api.load_env().get("BAMBU_REGION") or "global"
     password = getpass.getpass("Password (empty for Google/Apple accounts): ")
 
     def ask(kind):
-        return input("Code from the Bambu mail: " if kind == "mail" else "Authenticator code: ").strip()
+        prompt = {"mail": "Code from the Bambu mail/SMS: ", "totp": "Authenticator code: "}[kind]
+        return input(prompt).strip()
 
-    token = api.login(account, password, ask)
+    token = api.login(account, password, ask, region)
+    expires = int(time.time()) + int(token["expiresIn"]) if token.get("expiresIn") else ""
     api.save_env({
         "BAMBU_ACCOUNT": account,
+        "BAMBU_REGION": region,
         "BAMBU_TOKEN": token["accessToken"],
         "BAMBU_REFRESH_TOKEN": token.get("refreshToken", ""),
+        "BAMBU_TOKEN_EXPIRES": expires,
     })
     print(f"token saved to {api.env_file().resolve()}")
 
+
+def cmd_doctor(a):
+    """Check credentials, API access and the colour catalogue."""
+    ok = True
+    print(f"version      {api.VERSION}")
+    print(f"credentials  {api.env_file().resolve()}")
+    try:
+        client = api.Client(warn=False)
+        if client.expires:
+            print(f"token        expires {datetime.fromtimestamp(client.expires):%Y-%m-%d} "
+                  f"({int((client.expires - time.time()) / 86400)} days)")
+        else:
+            print("token        present, expiry unknown (stored by `bambu login` from now on)")
+        p = client.profile()
+        print(f"api          ok, account uid {p.get('uidStr') or p.get('uid')} ({client.api})")
+        print(f"printers     {len(client.devices())}")
+    except api.ApiError as e:
+        ok = False
+        print(f"api          FAIL: {e}")
+    print(f"colours      {api.color_catalog_source()}")
+    try:
+        print(f"             {len(api.color_catalog())} colour codes")
+    except api.ApiError as e:
+        ok = False
+        print(f"             FAIL: {e}")
+    sys.exit(0 if ok else 1)
+
+
+# --- spools ------------------------------------------------------------------
 
 def cmd_spools(a):
     spools = api.Client().spools()
     if a.material:
         q = a.material.lower()
         spools = [s for s in spools if q in (s["filamentName"] + " " + s["filamentType"]).lower()]
+    if a.low is not None:
+        spools = [s for s in spools if s["netWeight"] <= a.low]
     if a.json:
-        print(json.dumps(spools, ensure_ascii=False, indent=1))
-        return
+        return out_json(spools)
 
     names = color_names(_try_catalog())
 
     def name(s):
-        color = api.normalize_color(s["color"])
-        return names.get((s["filamentId"], color), color)
+        return s.get("displayName") or names.get((s["filamentId"], api.normalize_color(s["color"])),
+                                                 api.normalize_color(s["color"]))
 
-    if a.list:
-        for s in sorted(spools, key=lambda s: (s["filamentName"], api.normalize_color(s["color"]))):
+    if a.list or a.low is not None:
+        for s in sorted(spools, key=lambda s: (s["filamentName"], name(s), s["id"])):
+            where = api.slot_label(s)
+            where = f"{(s.get('deviceName') or '').strip()} {where}".strip() if where else ""
             print(f"{s['id']:>10}  {s['filamentName']:<17} {name(s):<20} {api.normalize_color(s['color']):<10} "
-                  f"{s['netWeight']:>5}/{s['totalNetWeight']} g  {s['createType']:<6} {s.get('note') or ''}")
+                  f"{s['netWeight']:>5}/{s['totalNetWeight']} g  {s['createType']:<6} {where:<14} {s.get('note') or ''}")
         print(f"{len(spools)} spools")
         return
 
@@ -76,23 +138,226 @@ def cmd_spools(a):
     for (filament, color), group in sorted(groups.items()):
         full = sum(1 for s in group if s["netWeight"] >= s["totalNetWeight"])
         grams = sum(max(s["netWeight"], 0) for s in group)
-        print(f"{filament:<17} {color:<22} {len(group):>2} spool{"s" if len(group) != 1 else " "} ({full} full)  {grams / 1000:5.2f} kg")
+        loaded = sum(1 for s in group if s.get("inPrinter"))
+        extra = f", {loaded} loaded" if loaded else ""
+        plural = "s" if len(group) != 1 else " "
+        print(f"{filament:<17} {color:<22} {len(group):>2} spool{plural} ({full} full{extra})  {grams / 1000:5.2f} kg")
     total = sum(max(s["netWeight"], 0) for s in spools)
     print(f"{len(spools)} spools, {total / 1000:.2f} kg")
 
 
+def cmd_catalog(a):
+    q = (a.query or "").lower()
+    rows = []
+    for code, c in sorted(api.color_catalog().items()):
+        en = c["fila_color_name"].get("en") or ""
+        line = f"{code}  {c['fila_id']}  {c['fila_type']:<20} {en:<24} {' '.join(c['fila_color'])}"
+        if q in line.lower() or q in json.dumps(c["fila_color_name"], ensure_ascii=False).lower():
+            rows.append((line, c))
+    if a.json:
+        return out_json([c for _, c in rows])
+    for line, _ in rows:
+        print(line)
+
+
+def cmd_add(a):
+    catalog = api.color_catalog()
+    if a.code not in catalog:
+        sys.exit(f"unknown colour code {a.code} - search with `bambu catalog <name>`")
+    color = catalog[a.code]
+    client = api.Client()
+    settings = {s["filamentId"]: s for s in client.filament_config()["filamentSettings"]
+                if s["filamentVendor"] == "Bambu Lab"}
+    if color["fila_id"] not in settings:
+        sys.exit(f"{color['fila_id']} is not in the cloud filament catalogue")
+    body = api.spool_body(color, settings[color["fila_id"]], a.weight, a.note or "")
+    extra_colors = [api.normalize_color(c) for c in color["fila_color"]] if len(color["fila_color"]) > 1 else []
+    print(f"{a.qty}x {body['filamentName']} {color['fila_color_name'].get('en')} {' '.join(extra_colors) or body['color']} "
+          f"{a.weight} g  note={body['note']!r}")
+    if a.dry_run:
+        return
+    before = {s["id"] for s in client.spools()} if extra_colors else set()
+    for _ in range(a.qty):
+        client.create(body)
+    if extra_colors:
+        # Gradient/multi-colour spools: create accepts one colour, the rest is set afterwards.
+        colour_type = 0 if color.get("fila_color_type") == "渐变色" else 1
+        for s in client.spools():
+            if s["id"] not in before:
+                client.update(s["id"], s["filamentName"], colors=extra_colors, colorType=colour_type)
+    print(f"created {a.qty}")
+
+
+SET_FIELDS = {  # option -> API field
+    "weight": "netWeight", "total": "totalNetWeight", "note": "note", "vendor": "filamentVendor",
+    "type": "filamentType", "filament_id": "filamentId", "display_name": "displayName",
+}
+
+
+def cmd_set(a):
+    client = api.Client()
+    s = client.spool(a.id)
+    if not s:
+        sys.exit(f"spool {a.id} not found")
+    if a.display_name == "":
+        sys.exit("the API does not allow clearing a display name once set (it rejects empty values)")
+    fields = {api_name: getattr(a, opt) for opt, api_name in SET_FIELDS.items() if getattr(a, opt) is not None}
+    if a.empty:
+        fields["netWeight"] = 0
+    if a.color:
+        fields.update(color=api.normalize_color(a.color), colors=[api.normalize_color(a.color)], colorType=2)
+    if a.colors:
+        cols = [api.normalize_color(c) for c in a.colors.split(",")]
+        fields.update(color=cols[0], colors=cols, colorType=1 if len(cols) > 1 else 2)
+    if not fields and not a.name:
+        sys.exit("nothing to set")
+    r = client.update(a.id, a.name or s["filamentName"], **fields)
+    if a.json:
+        return out_json(r)
+    print(f"{a.id} {r.get('filamentName')} {r.get('color')} {r.get('netWeight')}/{r.get('totalNetWeight')} g "
+          f"note={r.get('note')!r}")
+
+
+def cmd_rm(a):
+    client = api.Client()
+    found = []
+    for spool_id in a.ids:
+        s = client.spool(spool_id)
+        if not s:
+            sys.exit(f"spool {spool_id} not found - nothing deleted")
+        found.append(s)
+        print(f"{s['id']} {s['filamentName']} {api.normalize_color(s['color'])} {s['netWeight']} g {s.get('note') or ''}")
+    if a.dry_run:
+        return
+    client.delete([s["id"] for s in found])
+    print(f"deleted {len(found)}")
+
+
+def cmd_dedup(a):
+    client = api.Client()
+    pairs = api.find_twins(client.spools())
+    if a.json:
+        return out_json([{"rfid_spool": r["id"], "manual_spool": m["id"]} for r, m in pairs])
+    for r, m in pairs:
+        print(f"{m['id']} {m['filamentName']} {api.normalize_color(m['color'])} {m.get('note') or ''}"
+              f"  -> registered by RFID as {r['id']}")
+    if not pairs:
+        print("no manual spools replaced by RFID spools")
+        return
+    if not a.apply:
+        print(f"{len(pairs)} manual spools would be deleted; run with --apply")
+        return
+    client.delete([m["id"] for _, m in pairs])
+    print(f"deleted {len(pairs)}")
+
+
+def cmd_unslot(a):
+    client = api.Client()
+    s = client.spool(a.id)
+    if not s:
+        sys.exit(f"spool {a.id} not found")
+    if not s.get("inPrinter") or not s.get("amsSn"):
+        sys.exit(f"spool {a.id} is not assigned to an AMS slot")
+    print(f"{s['id']} {s['filamentName']} {api.normalize_color(s['color'])}: release "
+          f"{(s.get('deviceName') or '').strip()} {api.slot_label(s)}")
+    if a.dry_run:
+        return
+    res = client.unbind_slot(s).get("results") or []
+    codes = [r.get("code") for r in res]
+    print("released" if codes and all(c == 0 for c in codes) else f"server answered {res}")
+
+
+# --- printers ----------------------------------------------------------------
+
+def cmd_printers(a):
+    devices = api.Client().devices()
+    if a.json:
+        return out_json([_public_device(d) for d in devices])
+    for d in devices:
+        state = d.get("print_status") or ("online" if d.get("online") else "offline")
+        print(f"{d['dev_id']}  {d.get('name', '').strip():<16} {d.get('dev_product_name', ''):<6} "
+              f"{'online ' if d.get('online') else 'offline'} {state:<9} nozzle {d.get('nozzle_diameter')} mm  "
+              f"{(d.get('total_print_time') or 0) / 60:.0f} h printed")
+
+
+def _status_rows(client):
+    devices = client.devices()
+    tasks = {t["id"]: t for t in client.tasks(limit=20)}
+    rows = []
+    for d in devices:
+        row = {"device": d.get("name", "").strip(), "dev_id": d["dev_id"], "online": d.get("online"),
+               "status": d.get("print_status")}
+        t = tasks.get(d.get("print_job"))
+        if t and t.get("status") == 4:
+            done, left = api.task_progress(t)
+            row.update(job=t.get("title"), started=t.get("startTime"), planned_s=t.get("costTime"),
+                       progress_est=round(done, 3), remaining_est_s=int(left), grams=t.get("weight"),
+                       plate=t.get("plateIndex"))
+        rows.append(row)
+    return rows
+
+
+def cmd_status(a):
+    client = api.Client()
+    while True:
+        rows = _status_rows(client)
+        if a.json:
+            out_json(rows)
+        else:
+            if a.watch:
+                print("\033[2J\033[H", end="")
+            for r in rows:
+                head = f"{r['device']:<16} {'online' if r['online'] else 'offline':<8} {r['status'] or ''}"
+                if "job" in r:
+                    eta = datetime.fromtimestamp(time.time() + r["remaining_est_s"]).strftime("%H:%M")
+                    print(f"{head}\n  {r['job']}\n  started {_local(r['started'])}, ~{r['progress_est'] * 100:.0f}%, "
+                          f"~{_duration(r['remaining_est_s'])} left (ETA ~{eta}), {r['grams']} g")
+                else:
+                    print(head)
+            if a.watch:
+                print(f"\n(progress estimated from the sliced time; refresh every {a.watch}s, Ctrl-C to stop)")
+        if not a.watch:
+            return
+        time.sleep(a.watch)
+
+
+def cmd_firmware(a):
+    client = api.Client()
+    result = []
+    for d in client.devices():
+        fw = client.firmware(d["dev_id"])
+        latest = (fw.get("firmware") or [{}])[0]
+        result.append({"device": d.get("name", "").strip(), "dev_id": d["dev_id"], "installed": fw.get("version"),
+                       "latest": latest.get("version"), "notes": latest.get("description", ""),
+                       "ams": fw.get("ams") or []})
+    if a.json:
+        return out_json(result)
+    for r in result:
+        state = "up to date" if r["installed"] == r["latest"] else f"update available: {r['latest']}"
+        print(f"{r['device']:<16} {r['installed']}  {state}")
+        for ams in r["ams"]:
+            fw = (ams.get("firmware") or [{}])[0]
+            print(f"  AMS {ams.get('dev_model_name', '')} {ams.get('version', '')}"
+                  f"{'' if fw.get('version') in (None, ams.get('version')) else '  update: ' + fw['version']}")
+        if a.notes and r["notes"]:
+            print("\n" + r["notes"].strip() + "\n")
+
+
+# --- history -----------------------------------------------------------------
+
 def cmd_history(a):
     client = api.Client()
+    if a.show:
+        return _history_show(client, a)
     tasks = client.tasks()
     if a.month:
         tasks = [t for t in tasks if (t.get("startTime") or "").startswith(a.month)]
     if a.json:
-        print(json.dumps(tasks, ensure_ascii=False, indent=1))
-        return
+        return out_json(tasks)
     if a.list:
         for t in tasks:
             grams = sum(g for *_, g in api.task_usage(t))
-            print(f"{(t.get('startTime') or '')[:16].replace('T', ' ')}  {TASK_STATUS.get(t['status'], t['status']):<8} "
+            print(f"{t['id']:>11}  {_local(t.get('startTime'))}  {TASK_STATUS.get(t['status'], t['status']):<8} "
                   f"{grams:7.1f} g  {(t.get('costTime') or 0) / 3600:5.1f} h  {t.get('title') or ''}")
         return
 
@@ -128,120 +393,145 @@ def cmd_history(a):
     print(f"\n{len(tasks)} jobs, {sum(by_color.values()) / 1000:.2f} kg (aborted jobs estimated by runtime)")
 
 
-def cmd_catalog(a):
-    q = (a.query or "").lower()
-    for code, c in sorted(api.color_catalog().items()):
-        en = c["fila_color_name"].get("en") or ""
-        line = f"{code}  {c['fila_id']}  {c['fila_type']:<20} {en:<24} {c['fila_color'][0]}"
-        all_names = json.dumps(c["fila_color_name"], ensure_ascii=False).lower()
-        if q in line.lower() or q in all_names:
-            print(line)
+def _history_show(client, a):
+    task = next((t for t in client.tasks() if str(t["id"]) == str(a.show)), None)
+    if not task:
+        sys.exit(f"job {a.show} not found")
+    if a.cover:
+        if not task.get("cover"):
+            sys.exit("job has no cover image")
+        api.download(task["cover"], Path(a.cover))
+        print(f"cover saved to {a.cover}", file=sys.stderr)
+    if a.json:
+        return out_json(task)
+    names = color_names(_try_catalog())
+    print(f"{task.get('title')}\n"
+          f"  job {task['id']}, {TASK_STATUS.get(task['status'], task['status'])}, plate {task.get('plateIndex')}, "
+          f"{(task.get('deviceName') or '').strip()} ({task.get('deviceModel')})\n"
+          f"  {_local(task.get('startTime'))} - {_local(task.get('endTime'))}, sliced {_duration(task.get('costTime') or 0)}, "
+          f"{task.get('weight')} g, {(task.get('length') or 0) / 100:.1f} m")
+    for fid, color, grams in api.task_usage(task):
+        print(f"  {fid:<9} {names.get((fid, color), color):<20} {grams:7.1f} g")
+    if task.get("designTitle"):
+        print(f"  MakerWorld design {task.get('designId')}: {task['designTitle']}")
 
 
-def cmd_add(a):
-    catalog = api.color_catalog()
-    if a.code not in catalog:
-        sys.exit(f"unknown colour code {a.code} - search with `bambu catalog <name>`")
-    color = catalog[a.code]
+# --- presets -----------------------------------------------------------------
+
+def cmd_presets(a):
     client = api.Client()
-    settings = {s["filamentId"]: s for s in client.filament_config()["filamentSettings"]
-                if s["filamentVendor"] == "Bambu Lab"}
-    if color["fila_id"] not in settings:
-        sys.exit(f"{color['fila_id']} is not in the cloud filament catalogue")
-    body = api.spool_body(color, settings[color["fila_id"]], a.weight, a.note or "")
-    print(f"{a.qty}x {body['filamentName']} {color['fila_color_name'].get('en')} {body['color']} "
-          f"{a.weight} g  note={body['note']!r}")
-    if a.dry_run:
+    presets = client.presets()
+    if a.action == "rm":
+        found = [p for kind in presets.values() for p in kind if p.get("setting_id") in a.ids]
+        missing = set(a.ids) - {p["setting_id"] for p in found}
+        if missing:
+            sys.exit(f"not found: {', '.join(sorted(missing))} - nothing deleted")
+        for p in found:
+            print(f"{p['setting_id']}  {p.get('name')}")
+        if a.dry_run:
+            return
+        for p in found:
+            client.delete_preset(p["setting_id"])
+        print(f"deleted {len(found)} from the cloud; delete the local files in Bambu Studio too, "
+              "or Studio uploads them again")
         return
-    for _ in range(a.qty):
-        client.create(body)
-    print(f"created {a.qty}")
-
-
-def cmd_set(a):
-    client = api.Client()
-    s = client.spool(a.id)
-    if not s:
-        sys.exit(f"spool {a.id} not found")
-    fields = {k: v for k, v in {"netWeight": a.weight, "note": a.note}.items() if v is not None}
-    if a.color:
-        fields.update(color=a.color.upper(), colors=[a.color.upper()])
-    if not fields:
-        sys.exit("nothing to set")
-    r = client.update(a.id, s["filamentName"], **fields).get("filamentV2", {})
-    print(f"{a.id} {r.get('filamentName')} {r.get('color')} {r.get('netWeight')} g note={r.get('note')!r}")
-
-
-def cmd_rm(a):
-    client = api.Client()
-    found = []
-    for spool_id in a.ids:
-        s = client.spool(spool_id)
-        if not s:
-            sys.exit(f"spool {spool_id} not found - nothing deleted")
-        found.append(s)
-        print(f"{s['id']} {s['filamentName']} {api.normalize_color(s['color'])} {s['netWeight']} g {s.get('note') or ''}")
-    if a.dry_run:
-        return
-    client.delete([s["id"] for s in found])
-    print(f"deleted {len(found)}")
+    if a.json:
+        return out_json(presets)
+    for kind, items in presets.items():
+        for p in sorted(items, key=lambda p: p.get("name") or ""):
+            print(f"{kind:<9} {p.get('setting_id'):<20} {p.get('update_time', ''):<20} {p.get('name')}")
+    print(f"{sum(len(v) for v in presets.values())} presets")
 
 
 # --- argument parsing ------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="bambu", description=__doc__,
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="machine-readable output")
+
+    p = argparse.ArgumentParser(prog="bambu", description=__doc__, parents=[common],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument("--version", action="version", version=f"bambu {api.VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
 
-    s = sub.add_parser("login", help="log in and store the token")
-    s.add_argument("--account", help="email of the Bambu account")
-    s.set_defaults(fn=cmd_login)
+    def add(name, fn, help_text):
+        s = sub.add_parser(name, help=help_text, parents=[common])
+        s.set_defaults(fn=fn)
+        return s
 
-    s = sub.add_parser("spools", help="inventory grouped by filament and colour")
+    s = add("login", cmd_login, "log in and store the token")
+    s.add_argument("--account", help="email (or phone number in the China region)")
+    s.add_argument("--region", choices=sorted(api.REGIONS), help="default: global")
+    add("doctor", cmd_doctor, "check credentials, API access and colour catalogue")
+
+    s = add("spools", cmd_spools, "inventory grouped by filament and colour")
     s.add_argument("material", nargs="?", help="filter, e.g. PETG or 'PLA Matte'")
-    s.add_argument("--list", action="store_true", help="one line per spool")
-    s.add_argument("--json", action="store_true", help="raw API records")
-    s.set_defaults(fn=cmd_spools)
+    s.add_argument("--list", action="store_true", help="one line per spool, with AMS slot")
+    s.add_argument("--low", type=int, metavar="GRAMS", help="only spools with at most this much left")
 
-    s = sub.add_parser("history", help="print jobs and filament use per month and colour")
-    s.add_argument("--month", help="YYYY-MM or YYYY")
-    s.add_argument("--list", action="store_true", help="one line per job")
-    s.add_argument("--json", action="store_true", help="raw API records")
-    s.set_defaults(fn=cmd_history)
+    s = add("catalog", cmd_catalog, "search Bambu colour codes")
+    s.add_argument("query", nargs="?", help="colour name (any language), code or filament id")
 
-    s = sub.add_parser("catalog", help="search Bambu colour codes")
-    s.add_argument("query", nargs="?", help="colour name, code or filament id, e.g. jade, 10100, GFA01")
-    s.set_defaults(fn=cmd_catalog)
-
-    s = sub.add_parser("add", help="add spools by colour code")
+    s = add("add", cmd_add, "add spools by colour code")
     s.add_argument("code", help="colour code, e.g. 10100 (printed on Bambu store invoices)")
     s.add_argument("-n", "--qty", type=int, default=1)
     s.add_argument("--weight", type=int, default=1000, help="net weight in grams (default 1000)")
     s.add_argument("--note")
     s.add_argument("--dry-run", action="store_true")
-    s.set_defaults(fn=cmd_add)
 
-    s = sub.add_parser("set", help="change remaining weight, note or colour of a spool")
+    s = add("set", cmd_set, "change fields of a spool")
     s.add_argument("id")
     s.add_argument("--weight", type=int, help="remaining grams")
+    s.add_argument("--total", type=int, help="full net weight in grams")
+    s.add_argument("--empty", action="store_true", help="set remaining weight to 0")
     s.add_argument("--note")
     s.add_argument("--color", help="#RRGGBB or #RRGGBBAA")
-    s.set_defaults(fn=cmd_set)
+    s.add_argument("--colors", help="comma-separated colours of a multi-colour spool")
+    s.add_argument("--name", help="filament name, e.g. 'PLA Matte'")
+    s.add_argument("--vendor")
+    s.add_argument("--type", help="filament type, e.g. PLA")
+    s.add_argument("--filament-id", help="filament preset id, e.g. GFA01; empty string unlinks")
+    s.add_argument("--display-name", help="custom name shown instead of the colour (cannot be cleared again)")
 
-    s = sub.add_parser("rm", help="delete spools by id")
+    s = add("rm", cmd_rm, "delete spools by id")
     s.add_argument("ids", nargs="+")
     s.add_argument("--dry-run", action="store_true")
-    s.set_defaults(fn=cmd_rm)
+
+    s = add("dedup", cmd_dedup, "delete manual entries of spools that later registered via RFID")
+    s.add_argument("--apply", action="store_true", help="delete (default: only show)")
+
+    s = add("unslot", cmd_unslot, "release the AMS slot a spool is assigned to")
+    s.add_argument("id")
+    s.add_argument("--dry-run", action="store_true")
+
+    add("printers", cmd_printers, "printers bound to the account")
+    s = add("status", cmd_status, "printer state and current job")
+    s.add_argument("--watch", type=int, metavar="SECONDS", help="refresh periodically")
+    s = add("firmware", cmd_firmware, "installed and available firmware")
+    s.add_argument("--notes", action="store_true", help="print release notes")
+
+    s = add("history", cmd_history, "print jobs and filament use per month and colour")
+    s.add_argument("--month", help="YYYY-MM or YYYY")
+    s.add_argument("--list", action="store_true", help="one line per job")
+    s.add_argument("--show", metavar="JOB_ID", help="details of one job")
+    s.add_argument("--cover", metavar="FILE", help="with --show: save the plate image")
+
+    s = add("presets", cmd_presets, "slicer presets synced to the cloud")
+    s.add_argument("action", nargs="?", choices=["list", "rm"], default="list")
+    s.add_argument("ids", nargs="*", help="setting ids for rm")
+    s.add_argument("--dry-run", action="store_true")
     return p
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    args.json = getattr(args, "json", False)
     try:
         args.fn(args)
     except api.ApiError as e:
         sys.exit(f"error: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)
 
 
 if __name__ == "__main__":
